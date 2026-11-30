@@ -58,7 +58,7 @@ from .firewall import FIX_COMMAND, FirewallCheck
 from .inbox import InboxScanner, _within, check_inbox_root
 from .shared import sweep_share
 from .inputs import InputFile, check_file, sha256_of
-from .programs import FoundProgram, check_program_root, cmd_setup, find_program
+from .programs import FoundProgram, check_program_root, cmd_setup, find_program, find_program_path
 from .network import HostNetwork
 from .process import process_started
 from .wsb import WsbCli
@@ -450,7 +450,8 @@ class SandboxManager:
                             logon_wait_s=0, timeout=120)
 
     @_locked
-    def share_program(self, s: SandboxSession, name: str) -> dict:
+    def share_program(self, s: SandboxSession, name: str | None = None,
+                      executable: str | None = None, install_root: str | None = None) -> dict:
         """Share an installed program (programs.PROGRAMS) into the running Sandbox, read-only.
 
         Returns programs.FoundProgram.for_agent(): Guest folder, exe, PATH entries, env and a cmd line
@@ -460,33 +461,53 @@ class SandboxManager:
         self._need(s, STARTED, RUNNING)
         if not self.is_running(s):
             raise SandboxManagerError(RUNTIME_UNAVAILABLE, f"sandbox {s.sandbox_id} is not running")
+        if bool(name) == bool(executable) or (install_root is not None and executable is None):
+            raise SandboxManagerError(INVALID_ARGUMENT, "provide either program or executable, with optional install_root")
+        explicit = find_program_path(executable, install_root) if executable else None
+        if explicit:
+            name = explicit.name
         for p in s.programs:
             if p["name"] == name:
+                if p.get("status") == "UNKNOWN":
+                    raise SandboxManagerError(RUNTIME_UNAVAILABLE, "previous application mount is uncertain; inspect it without replay")
                 return self._program_answer(s, FoundProgram(name, Path(p["host_root"]), p["exe"], source=p.get("source", "installed")))
-        found = find_program(name, check=check_program_root)
-        self.wsb.share(s.sandbox_id, str(found.root.resolve()), found.guest_root)   # real path (MSIX redirects AppData)
-        s.programs.append({"name": name, "host_root": str(found.root), "exe": found.exe,
+        found = explicit or find_program(name, check=check_program_root)
+        row = {"name": name, "host_root": str(found.root), "exe": found.exe,
                            "guest_root": found.guest_root, "hard_links": found.hard_links, "source": found.source,
-                           "shared_at": _now()})
+                           "shared_at": _now()}
+        if explicit:
+            row["status"] = "UNKNOWN"
+            s.programs.append(row)
+            self._event(s, "PROGRAM_SHARE_PENDING", name=name, host_root=str(found.root), read_only=True)
+        self.wsb.share(s.sandbox_id, str(found.root.resolve()), found.guest_root)
+        if explicit:
+            row["status"] = "SHARED"
+        else:
+            s.programs.append(row)
         self._event(s, "PROGRAM_SHARED", name=name, host_root=str(found.root), guest_root=found.guest_root,
                     read_only=True, hard_links=found.hard_links, source=found.source)
         return self._program_answer(s, found)
 
-    @staticmethod
-    def _program_answer(s: SandboxSession, found: FoundProgram) -> dict:
+    def _program_answer(self, s: SandboxSession, found: FoundProgram) -> dict:
+        from .program_dependencies import prepare
         answer = found.for_agent()
-        answer["cmd_setup_all"] = cmd_setup([FoundProgram(p["name"], Path(p["host_root"]), p["exe"])
-                                             for p in s.programs])
+        answer["cmd_setup_all"] = cmd_setup([FoundProgram(p["name"], Path(p["host_root"]), p["exe"], source=p.get("source", "installed"))
+                                             for p in s.programs if p.get("status") != "UNKNOWN"])
+        answer["dependencies"] = prepare(self, s, found)
         return answer
 
     def _reshare_programs(self, s: SandboxSession) -> None:
         """A reset Sandbox is a new one: give it the programs the old one had (checked again)."""
         for p in list(s.programs):
             try:
-                found = find_program(p["name"], check=check_program_root)
+                if p.get("source") == "explicit_path":
+                    found = find_program_path(str(Path(p["host_root"]) / p["exe"]), p["host_root"])
+                else:
+                    found = find_program(p["name"], check=check_program_root)
                 self.wsb.share(s.sandbox_id, str(found.root.resolve()), found.guest_root)   # real path (MSIX redirects AppData)
                 self._event(s, "PROGRAM_SHARED", name=p["name"], host_root=str(found.root),
                             guest_root=found.guest_root, read_only=True, again=True)
+                self._program_answer(s, found)  # reprepare new Guest generation
             except SandboxManagerError as exc:
                 s.programs.remove(p)
                 self._event(s, "PROGRAM_SHARE_FAILED", name=p["name"], error=exc.message)

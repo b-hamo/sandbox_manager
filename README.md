@@ -1,5 +1,11 @@
 # sandbox_manager — Windows Sandbox Manager
 
+micro_VM 창 진단: `list_windows(session)`와 `capture_window(session, window_id)`는
+인증된 관리 서비스를 통해 기존 Guest의 창을 읽는다. 식별자는 세션/generation/VM에 묶인
+30초 유효 토큰이며 새 목록 조회가 이전 토큰을 폐기한다. 앱 실행이나 입력 대상을 바꾸지 않는다.
+이미지 크기/해시는 Manager에서, PNG 구조와 등록된 스크린샷 검사기는 Host에서 확인한다.
+Windows Sandbox와 이전 관리 서비스에는 이 기능이 없으며 새 VM을 대체 생성하지 않는다.
+
 명시적 micro_VM 앱 창 백엔드: [구성·소유권·제한](docs/micro-vm.md).
 
 배주한 담당. Secure CUA Runtime의 Runtime/Lifecycle Manager 중 **Windows Sandbox 부분**이다(WBS 3.1~3.3, 4.8, 5.9).
@@ -403,3 +409,7 @@ Host 경로 미전달, 보호된 상태 파일을 열지 않는 조회와 VM 소
 - 네트워크 격리(미결 16): Guest outbound 차단 등
 - 받는 폴더 Host 연결(이준원, 제안서 2026-10-08): `--inbox`, `prepare(inbox=)`·InboxWatcher, `inbox_download` 도구를 Broker 정책·감사 안으로. 승인 여부·내려받기 주소 범위는 같이 정함
 - Codex 창을 갑자기 닫으면 Sandbox가 남음(명시적 유지보수로만 회수). 바로 정리하는 감시 프로세스는 아직
+
+## 프로그램 의존성 캐시
+
+`program_dependencies.py`가 Windows Sandbox `share_program` 후 PE import를 분석하고 Visual C++ v14 누락 런타임을 Guest에 설치한다. 한글 2022 등록 정보는 설치 경로가 일치할 때 제한된 레지스트리 두 키와 WinHCc.ini를 복제한다. 캐시에는 분석 결과와 서명 확인한 설치 파일만 남기고 제품 번호는 저장하지 않는다. 위치는 `%LOCALAPPDATA%/SecureCUA/program-dependencies-v1`. 새 세션에서는 Guest를 다시 준비한다. `dependencies` 결과를 확인하고 실제 앱 실행/인증을 따로 검증한다. 동적 의존성·구형 VC·다른 제품 등록은 자동 준비 범위 밖이다. 시험: `tests/test_program_dependencies.py`.
