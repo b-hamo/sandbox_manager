@@ -7,7 +7,6 @@ before sending a capability. Mutating RPCs are never automatically replayed.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -19,7 +18,7 @@ from pathlib import Path
 
 from . import config
 from .errors import INVALID_ARGUMENT, RUNTIME_UNAVAILABLE, SandboxManagerError
-from .transfer_limits import MAX_FILE_BYTES, check_service
+from .transfer_limits import CHUNK_BYTES, check_service
 
 
 class ManagementService:
@@ -68,12 +67,20 @@ class ManagementService:
                        "payload": payload or {}}
             try:
                 process = subprocess.run([str(self.exe), "--client"], input=json.dumps(request).encode("utf-8"),
-                    capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+                    capture_output=True, timeout=3610 if operation == "put_commit" else 45, creationflags=subprocess.CREATE_NO_WINDOW)
                 reply = json.loads(process.stdout.decode("utf-8-sig"))
             except (OSError, subprocess.TimeoutExpired, ValueError, UnicodeError) as error:
                 raise SandboxManagerError(RUNTIME_UNAVAILABLE,
                     f"management {operation} outcome unknown; request {request['request_id']} not replayed") from error
             if process.returncode or reply.get("ok") is not True:
+                if operation in ("window_list", "window_capture"):
+                    result = reply.get("result")
+                    if isinstance(result, dict) and result.get("acknowledged") is False:
+                        guest = result.get("reply", {})
+                        reason = guest.get("error", "Guest window query failed") if isinstance(guest, dict) else "invalid Guest reply"
+                        raise SandboxManagerError("WINDOW_UNAVAILABLE", str(reason)[:256])
+                    if isinstance(reply.get("error"), dict) and reply["error"].get("code") == "service_operation_denied":
+                        raise SandboxManagerError(RUNTIME_UNAVAILABLE, "installed management service needs the window-inspection update; existing VM preserved")
                 raise SandboxManagerError(RUNTIME_UNAVAILABLE, f"management {operation} refused: {reply.get('error', reply)}")
             result = reply["result"]
             if operation in ("start", "status") and isinstance(result, dict) and result.get("id"):
@@ -135,24 +142,66 @@ class ManagementService:
             self.sync(session)
             return self.rpc(session, "share", {"bucket": bucket})
 
-    def _put(self, session, bucket, name, data):
-        digest = hashlib.sha256(data).hexdigest()
-        upload = self.rpc(session, "put_begin", {"bucket": bucket, "name": name, "size": len(data), "sha256": digest})
-        for offset in range(0, len(data), 65536):
-            acknowledged = self.rpc(session, "put_chunk", {"bucket": bucket, "upload_id": upload["upload_id"],
-                "offset": offset, "data": base64.b64encode(data[offset:offset + 65536]).decode("ascii")})
-            if acknowledged.get("offset") != min(len(data), offset + 65536):
-                raise SandboxManagerError(RUNTIME_UNAVAILABLE, "management chunk acknowledgement mismatch; not replayed")
-        committed = self.rpc(session, "put_commit", {"bucket": bucket, "upload_id": upload["upload_id"]})
-        if committed.get("published") is not True or committed.get("sha256") != digest or committed.get("size") != len(data):
+    def _put(self, session, bucket, name, stream, size, digest):
+        lease = self._lease(session)
+        request = {"protocol": "minobox-management-v1", "request_id": str(uuid.uuid4()),
+                   "op": "put_stream", "session": session, "capability": lease["capability"],
+                   "payload": {"bucket": bucket, "name": name, "size": size, "sha256": digest}}
+        committed = self._stream(request, stream, size)
+        if committed.get("published") is not True or committed.get("sha256") != digest or committed.get("size") != size:
             raise SandboxManagerError(RUNTIME_UNAVAILABLE, "management publication hash/size mismatch")
         self.hashes[(session, bucket, name)] = digest
+
+    def _stream(self, request, source, size):
+        """One native client and one authenticated pipe for the entire file.
+
+        Closing stdin is the explicit successful end marker. On source errors
+        kill only our client first: a disconnect discards the private staging
+        file. Never turn source failure into a valid end marker or retry it.
+        """
+        process = None
+        try:
+            process = subprocess.Popen([str(self.exe), "--stream"], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
+            remaining = size
+            while remaining:
+                data = source.read(min(CHUNK_BYTES, remaining))
+                if not data or len(data) > remaining:
+                    raise ValueError("source truncated during streaming publication")
+                process.stdin.write(data)
+                remaining -= len(data)
+            if source.read(1):
+                raise ValueError("source grew during streaming publication")
+            process.stdin.close()
+            process.stdin = None
+            stdout, _ = process.communicate(timeout=3610)
+            reply = json.loads(stdout.decode("utf-8-sig"))
+        except (OSError, subprocess.TimeoutExpired, ValueError, UnicodeError) as error:
+            raise SandboxManagerError(RUNTIME_UNAVAILABLE,
+                f"management put_stream outcome unknown; request {request['request_id']} not replayed: {error}") from error
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+                for pipe in (process.stdin, process.stdout, process.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+        if process.returncode or reply.get("ok") is not True:
+            raise SandboxManagerError(RUNTIME_UNAVAILABLE,
+                f"management put_stream refused; request {request['request_id']}: {reply.get('error', reply)}")
+        return reply["result"]
 
     def sync(self, session):
         with self.lock:
             if self.failure:
                 raise SandboxManagerError(RUNTIME_UNAVAILABLE, f"management projection stopped after an uncertain update: {self.failure}")
-            for (owner, bucket), source in tuple(self.mappings.items()):
+            for (owner, bucket), source in sorted(self.mappings.items(), key=lambda item: item[0][1] == "package"):
                 if owner != session:
                     continue
                 config.check_contents(source)
@@ -164,18 +213,30 @@ class ManagementService:
                     name = path.relative_to(source).as_posix()
                     names.add(name)
                     before = path.stat()
-                    if before.st_size > MAX_FILE_BYTES:
-                        raise SandboxManagerError(INVALID_ARGUMENT, "service projection file exceeds 512 MiB")
                     # These reads execute in the ordinary Host, never as the High
                     # service. A concurrent replacement cannot expose privileged
                     # files that this caller could not already read.
-                    data = path.read_bytes()
-                    after = path.stat()
-                    if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino) or len(data) != after.st_size:
-                        raise SandboxManagerError(RUNTIME_UNAVAILABLE, "source file changed during management publication")
-                    digest = hashlib.sha256(data).hexdigest()
-                    if self.hashes.get((session, bucket, name)) != digest:
-                        self._put(session, bucket, name, data)
+                    with path.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                        after = path.stat()
+                        if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+                            # No publication has started for these bytes. A writer
+                            # can still be filling a newly imported local file;
+                            # inspect it again on the next watch pass. Errors after
+                            # _put starts remain fatal and are never replayed.
+                            continue
+                        if self.hashes.get((session, bucket, name)) != digest:
+                            stream.seek(0)
+                            if bucket == "package" and name == config.INPUT_MANIFEST:
+                                try:
+                                    entries = json.load(stream)
+                                except json.JSONDecodeError:
+                                    continue  # Manager is rewriting its live manifest.
+                                if any(self.hashes.get((session, row["from"], row["name"].replace("\\", "/")))
+                                       != row["sha256"] for row in entries):
+                                    continue  # A listed input is still arriving.
+                                stream.seek(0)
+                            self._put(session, bucket, name, stream, before.st_size, digest)
                 for key in list(self.hashes):
                     if key[:2] == (session, bucket) and key[2] not in names:
                         self.rpc(session, "put_remove", {"bucket": bucket, "name": key[2]})

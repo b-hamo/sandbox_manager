@@ -95,7 +95,9 @@ class AutomaticVmManager(SandboxManager):
     def prepare_apps(self, s, apps):
         return self._backend(s).prepare_apps(s, apps)
 
-    def share_program(self, s, name):
+    def share_program(self, s, name=None, executable=None, install_root=None):
+        if executable is not None or install_root is not None:
+            return self._backend(s).share_program(s, name, executable, install_root)
         return self._backend(s).share_program(s, name)
 
     def is_running(self, s):
@@ -103,6 +105,16 @@ class AutomaticVmManager(SandboxManager):
 
     def window_state(self, s):
         return self._backend(s).window_state(s)
+
+    def list_windows(self, s):
+        if s.runtime_type != "MICRO_VM_APP_WINDOW":
+            raise SandboxManagerError(RUNTIME_UNAVAILABLE, "individual window inspection requires micro_VM app-window mode")
+        return self.micro.list_windows(s)
+
+    def capture_window(self, s, window_id):
+        if s.runtime_type != "MICRO_VM_APP_WINDOW":
+            raise SandboxManagerError(RUNTIME_UNAVAILABLE, "individual window inspection requires micro_VM app-window mode")
+        return self.micro.capture_window(s, window_id)
 
     def restart_runner(self, s, generation):
         return self._backend(s).restart_runner(s, generation)

@@ -117,16 +117,34 @@ VM 생성 없는 정리 완료로 인정한다. 누락되거나 다른 ID이면 
 Host의 대응 설치 변경은 `b-hamo/host_control#152`, 관리 서비스 변경은 `b-hamo/micro_VM#14`다.
 세 저장소의 대응 PR이 반영된 소스로 배포해야 하며 기존 0.1.0 wheel을 재사용하지 않는다.
 
-앱 ZIP과 관리 전송 파일은 개별 512 MiB(536870912바이트), 앱 staging 합계는
-2 GiB(2147483648바이트)까지 허용한다. native 서비스는 세션의 게시 파일과 전송 중
-예약 용량을 합쳐 2 GiB로 제한한다. 파일 개수, SHA-256, 읽기 전용 공유, 소유권 검사와
-불확실한 작업의 재실행 금지는 유지한다. inbox와 결과 반출의 별도 한도는 변경하지 않는다.
-
-micro_VM 관리 서비스도 일치하는 버전으로 배포해야 한다. commit 해시 검사는 512 MiB를
-허용하고, 요청 기록은 2 GiB를 전달하는 32768개 64-KiB 청크와 기타 RPC를 수용해야 한다.
-소스 파일 수정만으로 실행 중인 Host 모듈이 다시 로드되거나 FAILED 준비 상태가
-초기화되지 않는다. 재시도를 위해 기존 실패 기록을 지우지 않는다.
-현재 설치 경로는 유휴 상태의 서비스 업그레이드만 지원한다. worker를 유지하면 이전
-바이너리의 한도가 유지되므로 이 변경은 실행 중 세션에 즉시 적용되지 않는다.
+앱 준비용 ZIP은 파일당 512 MiB, staging 합계 2 GiB까지 허용한다. 관리 서비스 파일 전송에는 파일당·세션 합계 바이트 제한이 없다. 일반 Host는 512 KiB 단위로 파일을 읽어 보내며, 서비스가 전체 SHA-256을 검증하고 게스트에 읽기 전용으로 게시한다. 청크별 요청 기록은 세션 제어 요청과 별도로 보관한다. 실행 중인 worker의 전송 계약은 서비스 교체 후 적용된다.
 
 새 설치는 Manager의 transfer_limits와 실행 중인 관리 서비스의 health.transfer_limits가 일치해야 한다. start 이전에 읽기 전용 health 검사를 수행하며, 예전 서비스는 세션 생성 없이 거부한다. GCC는 명시 후보, MSYS2 UCRT64/MINGW64, PATH 순으로 검사하고 x64 MinGW-w64 구조 및 Windows 헤더가 없는 구형 MinGW를 거부한다. Host에서 GCC를 실행하여 탐색하지 않는다.
+
+
+## Binary streaming transfer (v1)
+
+The Manager uses one `MinoVmService.exe --stream` process and one authenticated
+named-pipe connection per file. A bounded JSON header contains only the session
+capability, relative name, size and SHA-256. After authorization, the worker sends
+`stream_ready`. Raw binary frames (up to 512 KiB) follow without per-frame replies,
+base64, durable receipts or disk flushes. A zero-length frame explicitly ends the
+stream. These are bounded I/O buffers, not separate chunk RPCs.
+
+The worker flushes once, verifies exact length and SHA-256, and atomically renames
+the file into the read-only VM projection. Disconnect, idle timeout (60 seconds
+per frame), length/hash mismatch or disk failure discards the private `.part`.
+Worker restart removes orphaned files in its dedicated `management/streams`
+directory before accepting work. There is no resume or automatic retransmission.
+An already published file survives a failed replacement. If the final receipt is
+lost after publication, the outcome is unknown: the completed file is retained,
+and the durable request ID prevents another mutation. EOF is not a disconnect.
+
+Health/describe advertise `transfer_limits.stream_version = 1`; new Managers
+reject an older worker before creating a session. Legacy chunk RPCs remain for
+compatibility. No file/session byte quota is introduced.
+
+The existing broker handles one request at a time, so a stream occupies that
+broker until publication or failure; other VM control requests may wait or time
+out. VMs continue running. This version does not add concurrent transfer/control
+channels. A separate channel is a future change, not a claimed property here.

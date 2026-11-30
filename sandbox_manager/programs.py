@@ -6,8 +6,9 @@ the program's own install folder into the running Sandbox with `wsb share` (no r
 Host folder is unchanged afterwards (6,146 files, 0 changed).
 
 Rules:
-- only programs in PROGRAMS: a compiler or interpreter that runs from its own folder. Programs that need
-  an installer, a service or a licence (Office, Adobe, Visual Studio) cannot work this way and are not listed
+- PROGRAMS provides name-based discovery; find_program_path accepts an explicit executable and root.
+  Manager follows sharing with scoped runtime/registration preparation (program_dependencies.py).
+  Services, arbitrary licence stores and application activation are not inferred from a folder mount.
 - always read-only: WsbCli.share() has no way to ask for write access
 - the shared folder is the program's install folder only, never the user's profile or one of its parents;
   inside the profile only AppData\\Local\\Programs\\... is accepted (where Python installs per user)
@@ -22,6 +23,7 @@ fetching and updating languages is not this project's job, and pinned URLs and d
 from __future__ import annotations
 
 import os
+import hashlib
 import shutil
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
@@ -87,18 +89,24 @@ class FoundProgram:
     source: str = "installed"            # always installed on this PC (kept in the answer for the Agent)
 
     @property
+    def spec(self) -> Program:
+        if self.source == "explicit_path":
+            return Program(self.exe, self.exe, (str(PureWindowsPath(self.exe).parent),), ())
+        return PROGRAMS[self.name]
+
+    @property
     def guest_root(self) -> str:
-        if PROGRAMS[self.name].keep_name:
+        if self.spec.keep_name:
             return f"{GUEST_TOOLS}\\{self.name}\\{self.root.name}"
         return f"{GUEST_TOOLS}\\{self.name}"
 
     def guest_path(self) -> list[str]:
-        return [str(PureWindowsPath(self.guest_root, p)) if p else self.guest_root for p in PROGRAMS[self.name].path]
+        return [str(PureWindowsPath(self.guest_root, p)) if p else self.guest_root for p in self.spec.path]
 
     def for_agent(self) -> dict:
         """What the Agent needs in the Guest: where it is and how to set up a command prompt."""
         answer = {"name": self.name, "guest_root": self.guest_root, "exe": f"{self.guest_root}\\{self.exe}",
-                  "path": self.guest_path(), "env": dict(PROGRAMS[self.name].env), "cmd_setup": cmd_setup([self]),
+                  "path": self.guest_path(), "env": dict(self.spec.env), "cmd_setup": cmd_setup([self]),
                   "read_only": True, "source": self.source}
         shell = next((s for s in SHELLS if (self.root / s).is_file()), None)
         if self.name == "git" and shell:
@@ -110,7 +118,7 @@ def cmd_setup(found: list[FoundProgram]) -> str:
     """One cmd line for all of them. Separate `set "PATH=x;%PATH%"` joined with & would each expand
     %PATH% before any of them runs, so only the last would count."""
     path = [d for f in found for d in f.guest_path()]
-    env = {k: v for f in found for k, v in PROGRAMS[f.name].env}
+    env = {k: v for f in found for k, v in f.spec.env}
     return " & ".join([f'set "PATH={";".join(path)};%PATH%"'] + [f'set "{k}={v}"' for k, v in env.items()])
 
 
@@ -184,6 +192,32 @@ def _candidate(name: str, c: str | None) -> FoundProgram | None:
 def find_installed(name: str, *, which=shutil.which) -> FoundProgram:
     """The first installed copy, unchecked."""
     return find_program(name, which=which)
+
+
+def find_program_path(executable: str, install_root: str | None = None) -> FoundProgram:
+    """Validate an explicit local application without executing it on the Host."""
+    exe = Path(executable)
+    root = Path(install_root) if install_root else exe.parent
+    for path in (root, exe):
+        if not path.is_absolute() or str(path).startswith("\\\\"):
+            raise SandboxManagerError(INVALID_ARGUMENT, "use absolute local application paths")
+        if any(c in str(path)[len(path.anchor):] for c in ':\x00\r\n'):
+            raise SandboxManagerError(INVALID_ARGUMENT, "invalid application path")
+        if any(p.is_symlink() or p.is_junction() for p in (path, *path.parents)):
+            raise SandboxManagerError(INVALID_ARGUMENT, "application path contains a link")
+    root, exe = root.resolve(), exe.resolve()
+    if not exe.is_file() or exe.suffix.lower() != ".exe" or not exe.is_relative_to(root):
+        raise SandboxManagerError(INVALID_ARGUMENT, "executable must be an .exe inside the installation root")
+    with exe.open("rb") as stream:
+        if stream.read(2) != b"MZ":
+            raise SandboxManagerError(INVALID_ARGUMENT, "executable has no Windows MZ header")
+    broad = {Path(os.environ.get(key, "C:/" )).resolve()
+             for key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")}
+    if root in broad:
+        raise SandboxManagerError(INVALID_ARGUMENT, "select a single application's installation folder")
+    identity = os.path.normcase(str(root)) + "\n" + os.path.normcase(str(exe))
+    name = "app-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+    return check_program_root(FoundProgram(name, root, str(exe.relative_to(root)), source="explicit_path"))
 
 
 def check_program_root(found: FoundProgram, *, home: Path | None = None) -> FoundProgram:

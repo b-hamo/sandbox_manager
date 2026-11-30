@@ -53,6 +53,8 @@ class MicroVmManager(SandboxManager):
             raise SandboxManagerError(INVALID_ARGUMENT, "micro_VM package or ScrpRelay executable is missing")
         self._relays: dict[str, list[subprocess.Popen]] = {}
         self.management = None
+        from .window_inspection import WindowInspection
+        self._windows = WindowInspection(self)
         if (self.package / "management.json").is_file():
             from .management_service import ManagementService
             self.management = ManagementService(self.package, self.vm_root, self.root)
@@ -364,7 +366,10 @@ class MicroVmManager(SandboxManager):
         row = self._wait_run(s, launched, exit_required=True)
         return row["process_status"]["exit_code"]
 
-    def share_program(self, s, name):
+    def share_program(self, s, name=None, executable=None, install_root=None):
+        if executable is not None or install_root is not None:
+            raise SandboxManagerError(RUNTIME_UNAVAILABLE,
+                                      "explicit read-only application mounts require Windows Sandbox")
         result = self.prepare_apps(s, [name])
         if not result["prepared"]:
             raise SandboxManagerError(RUNTIME_UNAVAILABLE, f"application preparation incomplete: {result['apps']}")
@@ -432,6 +437,14 @@ class MicroVmManager(SandboxManager):
 
     def window_state(self, s: SandboxSession) -> str:
         return "UNAVAILABLE"
+
+    @_locked
+    def list_windows(self, s):
+        return self._windows.list(s)
+
+    @_locked
+    def capture_window(self, s, window_id):
+        return self._windows.capture(s, window_id)
 
     @_locked
     def restart_runner(self, s: SandboxSession, generation: int) -> None:
